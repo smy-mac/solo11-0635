@@ -469,3 +469,17 @@ def read_block(source, index):
     require(first == actual_first, 'directory_entry', start + pos + 14)
     require(last == actual_last, 'directory_entry', start + pos + 22)
     return raw
+
+
+# Multi-window sparse export (CLI subcommand ``windows``); see windows.py.
+from .windows import (  # noqa: E402,F401
+    WINDOW_ALIASES,
+    WINDOW_LIMIT,
+    export_windows,
+    extract_windows,
+    parse_endpoint,
+    read_windows,
+    validate_windows,
+    window_intersects_span,
+    windows_from_options,
+)

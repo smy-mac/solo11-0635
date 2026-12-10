@@ -10,6 +10,7 @@ import sys
 import time
 
 from . import CHUNK, RECORD, Decoder, Encoder, FormatError, read_block, require, stream
+from .windows import WINDOW_ALIASES, export_windows, windows_from_options
 
 
 class Digest:
@@ -138,12 +139,15 @@ class StdinReader:
 
 
 def run(args):
+    is_windows = args.action == 'windows'
+    windows = windows_from_options(args.window_options) if is_windows else None
     source_context = (nullcontext(StdinReader(sys.stdin.buffer.raw)) if args.input == '-'
                       else open(args.input, 'rb', buffering=0,
                                 opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK)))
     with source_context as source:
         identity = os.fstat(source.fileno())
-        require(args.input != '-' or args.action != 'block', 'input_type', 0)
+        require(args.input != '-' or args.action not in ('block', 'windows'),
+                'input_type', 0)
         require(args.input == '-' or stat.S_ISREG(identity.st_mode), 'input_type', 0)
         if args.action == 'verify':
             return stream(source, Decoder(lambda _: None))
@@ -160,6 +164,8 @@ def run(args):
 
             if args.action == 'decode':
                 return stream(source, Decoder(receive))
+            if is_windows:
+                return export_windows(source, windows, receive)
             data = read_block(source, args.index)
             receive(data)
             return len(data) // RECORD.size
@@ -187,7 +193,21 @@ def main(argv=None):
             mode.add_argument('index', type=int)
         if action != 'verify':
             mode.add_argument('-o', '--output', required=True)
+    windows_mode = modes.add_parser(
+        'windows', aliases=WINDOW_ALIASES,
+        help='export raw records hitting one or more half-open time windows')
+    windows_mode.add_argument('input', help='stable, seekable ordinary TXS1 file')
+    windows_mode.add_argument('-o', '--output', required=True,
+                              help='destination for the concatenated raw 16-byte records')
+    windows_mode.add_argument(
+        '--window', '--range', dest='window_options', action='append', nargs=2,
+        metavar=('LOW', 'HIGH'),
+        help='half-open interval [LOW, HIGH) in archive timestamp units; '
+             'repeat 1 to 4096 times. LOW is within signed i64; HIGH may be 2^63. '
+             'Equal endpoints denote an empty window.')
     args = parser.parse_args(argv)
+    if args.action in WINDOW_ALIASES:
+        args.action = 'windows'
     try:
         count = run(args)
     except FormatError as error:

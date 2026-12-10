@@ -7,9 +7,12 @@ python3 -B -m timestamp_xor_series encode measurements.raw -o measurements.txs
 python3 -B -m timestamp_xor_series decode measurements.txs -o restored.raw
 python3 -B -m timestamp_xor_series verify measurements.txs
 python3 -B -m timestamp_xor_series block measurements.txs 0 -o first.raw
+python3 -B -m timestamp_xor_series windows measurements.txs -o hits.raw \
+  --window -99830 -99780 --window -99790 -99750 \
+  --window -59030 9223372036854775808
 ```
 
-前三个命令支持 `-` 读取非寻址 stdin。`block` 接受稳定、可寻址的普通文件，块号从零开始。输出文件原子发布，标准输出为操作和记录数。失败以非零状态退出，标准错误包含类别及从零开始的输入字节偏移。文件系统和发布错误使用偏移 0。空输入合法，残缺原始记录报 `truncated_record`。
+前三个命令支持 `-` 读取非寻址 stdin。`block` 接受稳定、可寻址的普通文件，块号从零开始。`windows` 同样只接受稳定、可寻址的普通 TXS1 文件（不接受 `-`），用重复的 `--window LOW HIGH`（等价别名 `--range`，子命令别名 `window`/`ranges`/`extract`）一次给出 1 至 4096 个半开区间 `[LOW, HIGH)`，端点为归档原有整数时间戳单位；`LOW` 必须在有符号 64 位范围 `[-2^63, 2^63-1]` 内，`HIGH` 还允许取 `2^63` 以选中最大时间戳。端点只接受严格十进制整数（可选正负号）。越界端点报 `window_endpoint offset=0`，`LOW > HIGH` 报 `window_reversed offset=0`，区间数越界报 `window_count offset=0`；`LOW == HIGH` 是合法空窗。窗口可乱序、重复、重叠或相接，输出仍按源时间顺序排列，每条命中记录只出现一次，16 字节记录逐字节保留（含正负零与全部 NaN 位模式）。合法空归档或无命中请求发布零字节文件并打印 `windows records=0`；成功时标准输出为 `windows records=<实际发布条数>`。输出原子发布，沿用同一套锁、同文件身份（含硬链接）拒绝、读回校验与失败保留语义。
 
 ## v1 字节格式
 
@@ -41,7 +44,19 @@ python3 -B -m timestamp_xor_series block measurements.txs 0 -o first.raw
 
 目标目录由调用者控制。每目标使用同目录持久锁文件，合作进程使用非阻塞排他锁。保留 `.txs1-` 前缀给锁和私有暂存，持锁者才回收符合该目标保留名称、普通文件、所有者、权限和单链接约定的暂存。拒绝符号链接、非普通目标和同输入文件身份的目标。编码完成后用正式解码器读回，核对记录数和原始字节 SHA-256。解码及块提取读回核对长度和 SHA-256。成功后同步暂存、原子替换、同步父目录。
 
-替换前失败会保留旧目标，重跑会从稳定输入重新编解码。替换后父目录同步失败返回 `publication_uncertain`，此时应检查当前目标是否存在并对容器执行 `verify`，或将原始输出的长度与摘要与稳定输入的预期对照。掉电持久性依赖文件系统落实 `fsync` 和同目录原子替换语义。基线的测试屏障设在已同步暂存与替换之间，等待有界。测试分别向真实 encode、decode 进程发送 SIGKILL 并验证恢复。
+替换前失败会保留旧目标，重跑会从稳定输入重新编解码。替换后父目录同步失败返回 `publication_uncertain`，此时应检查当前目标是否存在并对容器执行 `verify`，或将原始输出的长度与摘要与稳定输入的预期对照。掉电持久性依赖文件系统落实 `fsync` 和同目录原子替换语义。基线的测试屏障设在已同步暂存与替换之间，等待有界。测试分别向真实 encode、decode 以及 windows 进程发送 SIGKILL 并验证恢复。
+
+## 多时间窗稀疏导出（windows）
+
+`export_windows(source, windows, receiver)`（包根亦可导入，别名 `read_windows`/`extract_windows`）是 `windows` 子命令的生产入口：`source` 为可寻址二进制文件对象，`windows` 为整数 `(low, high)` 对的可迭代对象，`receiver` 接收按块成批的连续 16 字节记录。
+
+导出前无条件完成局部结构核对：魔数、固定尾（标签与 CRC、目录起点/长度、总条数）、整个目录（标签、条目数、长度、CRC、逐条目字段、偏移覆盖链、条数合计、跨块首末时间差）以及全部实有块头（标签、条数、有效位数与段长，并与目录声明逐项一致）。即使所有窗口都无命中，这些检查也照常执行。
+
+目录声明的闭区间 `[first, last]` 与任一**非空**窗口 `[low, high)` 满足 `last >= low and first < high` 时，该块必须读取整段并通过完整局部校验：块 CRC、位字段与有效位恰好耗尽，恢复出的 `first/last` 与目录一致；即使该块内最终没有一条记录命中也不例外。其余块只读取 7 字节块头，其载荷与 CRC 绝不读取。目录 CRC 正确但与实有块头矛盾报 `directory_entry`（偏移指向目录中矛盾字段），命中块载荷损坏报 `crc`（偏移为该块 CRC 字段起点），尾部截断报 `truncated`/`crc` 等，尾后垃圾使最后 25 字节尾段校验失败并报 `tail_tag`/`crc`；所有偏移均从源文件第一个字节起算。多处错误并存时报告最先检出的任一错误。导出成功只表示结构检查与本次涉及块通过校验；整份归档的载荷完整性仍由 `verify` 判定。
+
+读取预算按源文件读取接口实际返回的字节总数计（重复读取同样计入），所有读请求经 `read_at` 切分且单次请求不超过 64 KiB（`CHUNK = 65536`）。离线验收使用 `tools/verify_baseline.py` 中 worker 0（种子 `704921 + 0*3 + profile`）的 smooth/bursts/special 三份 4099 条输入，不平移时间戳，窗口依次为 `[t[2064], t[2072])`、`[t[20], t[24])`、`[t[4096], 2^63)`、`[t[16], t[21])`；重叠的前两组在下标 16–23 合并去重，与 2064–2071、4096–4098 合计恰为 19 条（304 字节）。生产实现的单进程源读取量分别为 1182、9249、5416 字节，低于验收上限 1203、9270、5437（上限对应“先扫描全部 17 个块头、再完整重读 3 个涉及块”的参考读法，多出的 21 字节正是三个涉及块被重复读取的 7 字节块头）。
+
+`tests/test_windows.py` 在同一生产入口覆盖上述契约：三份基准输入的精确 19 条与逐字节输出、经 `tests/count_reads.py` 计数的“预热一次 + 新工作目录重复三次”进程级读取预算与 64 KiB 请求上限、窗口校验与排序去重、空归档/无命中零字节发布、零命中相交块仍完整校验、非涉及块载荷不读取的读区间记录、各类损坏的类别与偏移、同文件/硬链接拒绝、非阻塞锁冲突、SIGKILL 保留与重跑、目录同步不确定后的报告与重跑。
 
 ## 离线验证
 
@@ -49,5 +64,7 @@ python3 -B -m timestamp_xor_series block measurements.txs 0 -o first.raw
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/txs-report
 ```
+
+测试套件包含 `test_codec.py` 的黄金字节、独立位预言机、随机访问、畸形输入、会话状态、输出失败与 SIGKILL 恢复回归，以及 `test_windows.py` 的多窗口导出、读取预算、精确输出与失败重跑验收。
 
 基线在临时副本编译并执行完整测试，启动两个独立工作进程。固定种子生成平滑、突变、特殊浮点位模式三种输入。预热一次并测量三轮，每轮 90 秒、整套 600 秒。计时覆盖放行到最后一次解码发布，字节和随机块核验在计时结束后执行。每轮 24594 条编解码对，吞吐取三次实测中位数，峰值 RSS 取六个实测工作 PID 的生命周期 `wait4` 最大单值。最后一行为机器可读报告，内含命令、完整测试及工作进程日志、输入摘要、每轮测量和实测环境。
