@@ -7,9 +7,10 @@ python3 -B -m timestamp_xor_series encode measurements.raw -o measurements.txs
 python3 -B -m timestamp_xor_series decode measurements.txs -o restored.raw
 python3 -B -m timestamp_xor_series verify measurements.txs
 python3 -B -m timestamp_xor_series block measurements.txs 0 -o first.raw
+python3 -B -m timestamp_xor_series recover damaged.txs -o recovery-package
 ```
 
-前三个命令支持 `-` 读取非寻址 stdin。`block` 接受稳定、可寻址的普通文件，块号从零开始。输出文件原子发布，标准输出为操作和记录数。失败以非零状态退出，标准错误包含类别及从零开始的输入字节偏移。文件系统和发布错误使用偏移 0。空输入合法，残缺原始记录报 `truncated_record`。
+前三个命令支持 `-` 读取非寻址 stdin。`block` 接受稳定、可寻址的普通文件，块号从零开始。输出文件原子发布，标准输出为操作和记录数。失败以非零状态退出，标准错误包含类别及从零开始的输入字节偏移。文件系统和发布错误使用偏移 0。空输入合法，残缺原始记录报 `truncated_record`。`recover` 是显式离线恢复操作，输出为可离线打开的恢复包目录，详见下文「恢复操作 `recover`」。
 
 ## v1 字节格式
 
@@ -43,11 +44,58 @@ python3 -B -m timestamp_xor_series block measurements.txs 0 -o first.raw
 
 替换前失败会保留旧目标，重跑会从稳定输入重新编解码。替换后父目录同步失败返回 `publication_uncertain`，此时应检查当前目标是否存在并对容器执行 `verify`，或将原始输出的长度与摘要与稳定输入的预期对照。掉电持久性依赖文件系统落实 `fsync` 和同目录原子替换语义。基线的测试屏障设在已同步暂存与替换之间，等待有界。测试分别向真实 encode、decode 进程发送 SIGKILL 并验证恢复。
 
+## 恢复操作 `recover`
+
+离线录制归档有时只有个别数据块损坏，分析人员仍需要损坏前后的样本。`decode` 遇到坏块会停止，`block` 也可能因为别处的块头损坏而拒绝读取完好的目标块。`recover` 在操作期间不修改输入，把有依据的完整片段与缺口清单一起发布为一个可离线打开的**包目录**（别名 `recovery`、`restore`）：
+
+```sh
+python3 -B -m timestamp_xor_series recover damaged.txs -o recovery-package
+python3 -B -m timestamp_xor_series verify recovery-package/fragments/fragment-000.txs1
+python3 -B -m timestamp_xor_series decode recovery-package/fragments/fragment-000.txs1 -o part.raw
+python3 -B -m timestamp_xor_series block recovery-package/fragments/fragment-000.txs1 0 -o block.raw
+```
+
+`recover` 只接受操作期间保持不变的普通、可寻址 TXS1 文件，不接受 stdin；沿用 v1 的 4,096 块、1,048,576 条、16 MiB 原始记录和 20 MiB 容器上限，单次源读取请求不超过 64 KiB。实现只常驻目录条目、目录段（至多 122,889 字节）、当前块段（数 KiB）和当前块原始记录（至多 4,096 字节），不持有完整源文件或完整解码记录流。
+
+**结构依据闸门。** 恢复前必须确认魔数、目录和尾部符合 v1：魔数逐字节比对；尾段标签与 CRC；尾中目录起点/长度自洽且指向目录；目录标签、条目数、长度与 CRC；目录声明的全部块范围从偏移 4 起逐条 `offset` 相接，长度落在该条数允许的位长范围内，连续、无重叠并恰好覆盖数据区 `[4, 目录起点)`；非末块恰 256 条、末块 1 至 256 条；条目首末时间跨度与跨块相邻时间差成立；条目条数之和等于尾总条数且满足记录/原始字节预算。若目录或尾部无法提供这样的依据——包括 CRC 正确却把块范围指进相邻块、总条数矛盾、尾后存在额外字节、魔数/标签/CRC 错误——整次恢复非零退出，标准错误给出错误类别和从源文件开头算起的字节偏移（尾后额外字节报 `trailing_bytes`，偏移为第一个额外字节），不发布新包，既有目标逐字节保留。规范文件的尾固定在 EOF；若 EOF 处尾窗口无效，恢复器会分块扫描带合法 CRC 与字段自洽的尾候选以区分“尾后附加字节”和“尾本身损坏”，扫描仍是有界顺序读取。
+
+**逐块核对与独立片段。** 在目录给出的每个范围内，只有块头（标签、条数、有效位长）、块头隐含段长与目录段长一致、载荷 CRC、完整 v1 位流检查（填充位为零、有效位恰好耗尽、时间码与值窗口全部规则）以及解出的记录数和首末时间均与目录条目相符，该块才能恢复。失败块的记录一条也不进入结果；其后能够独立通过检查的块仍照常恢复，每个失败块的类别与源内偏移写入清单。每段连续通过检查的块按源顺序复制其已封签的原始块字节（不重编码），并为该段重新生成目录与固定尾，形成一份独立标准 TXS1，按源顺序编号列入包内。每份片段发布前用正式 `Decoder` 读回，核对总条数、原始字节长度与解码字节 SHA-256 同逐块核对所得一致。分析人员随后可直接对每份片段使用现有 `verify`、`decode` 和 `block`，得到与源中对应记录逐字节一致的结果，包括短尾、正负零和不同 NaN 载荷。
+
+**恢复包布局与机器可读清单。**
+
+```text
+recovery-package/
+  manifest.json
+  fragments/
+    fragment-000.txs1
+    fragment-001.txs1
+```
+
+`manifest.json` 为 UTF-8 机器可读 JSON（`format` 为 `txs1-recovery-package`，`manifest_version` 为 1），包含源文件路径、大小与 SHA-256、v1 上限、汇总计数，以及：
+
+- `fragments[]`：`index`、相对包根的 `path`、`source_block_range`（零基半开块区间）、`source_record_range`（零基半开记录区间 `[start, end)`）、`block_count`、`record_count`、首末时间、文件逻辑字节数与 SHA-256；
+- `gaps[]`：每个失败块一条，给出 `block`（零基块号）、`source_block_range`、`source_record_range`（半开区间）、`record_count`、`category`（与 CLI 诊断同名的失败类别）和 `offset`（源文件内字节偏移）。
+
+合法空文件产生只含空清单的恢复包（`fragments` 与 `gaps` 均为空），命令返回 0；目录可信但所有块都损坏时，可以发布只含 `manifest.json` 的缺口包，命令同样返回 0。
+
+**发布、争用与崩溃语义。** 输出路径是包目录。发布沿用同一目标的持久锁 `.txs1-<sha256(目标名)>.lock`，合作进程以非阻塞排他锁争用同一目标，冲突立即报 `output_locked`。包先写入同目录保留名私有暂存目录 `.<key>.recovery-stage/`（目录 0700、文件 0600，仅属主可回收），每个片段与清单 fsync 后到达与其它命令相同的 `TXS_TEST_BARRIER_FDS` 屏障点（即“发布前同一时刻”的测量点）；随后把既有包改名为 `.<key>.recovery-old/`，原子替换暂存目录为目标，fsync 父目录，再删除旧包并再次 fsync。替换后父目录同步失败报 `publication_uncertain`，此时新包通常已经就位，应直接对包内片段执行 `verify` 或重跑恢复。恢复失败、写入失败或替换前进程被 SIGKILL 时，既有目标逐字节保留；持锁者重跑会回收符合身份约定的残留暂存/备份并发布完整新包，因此重跑后能打开完整新包并解码最后一个缺口之后的短尾。拒绝输出与源文件为同一文件的请求（按 `(st_dev, st_ino)` 判定，覆盖硬链接，报 `same_file`），也拒绝符号链接和非目录目标（`output_type`）。
+
+**空间验收。** `tools/verify_recovery.py` 使用仓库离线基准种子 704921 对应的 worker 0 special 位模式输入（4,099 条；正常 TXS1 恰为 38,307 字节），先生成正常 TXS1，再翻转零基第 3 块载荷首字节的最低位、把零基第 9 块的标签字节改为零，目录和尾部保持原样。脚本预热一次后在三个全新工作目录各运行一个恢复进程（验收环境固定 2 CPU、2,048 MiB，脚本记录 cgroup `cpu.max`/`memory.max` 与子进程 `VmHWM`），在发布前屏障时刻统计工作目录内新增普通文件的逻辑字节数之和——包含待发布恢复包的暂存树，排除源文件与空锁文件——要求三次峰值的最大值不超过 38,307 字节；同时断言恢复结果恰为记录区间 `[0, 768)`、`[1024, 2304)`、`[2560, 4099)` 与两处缺口（块 3 `crc`、块 9 `block_tag`），并对每份片段运行 `verify`/`decode`/`block` 与原始记录逐字节比对，含最后缺口之后的 3 条短尾。
+
+```sh
+python3 -B tools/verify_recovery.py --report-dir /tmp/txs-recovery-report
+```
+
+本仓库当前实现的屏障时刻合计为 35,298 字节（三个片段 33,635 字节加清单 1,663 字节），恢复进程屏障点峰值 RSS 约 15 MiB。
+
 ## 离线验证
 
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/txs-report
+python3 -B tools/verify_recovery.py --report-dir /tmp/txs-recovery-report
 ```
+
+`tests/test_recovery.py` 覆盖恢复包的全部结果：种子 704921 验收夹具的精确区间/缺口/类别与逐字节片段、空文件与全损包、相邻坏块分段、合法 CRC 但位流非法的缺口、十二类结构依据失败及偏移、64 KiB 读取上限、同文件/硬链接/符号链接拒绝、失败保留、锁争用、SIGKILL 后重跑、目录同步不确定与自愈。`tools/verify_recovery.py` 是上文空间验收的可执行实现，输出最后一行为机器可读 JSON 报告。
 
 基线在临时副本编译并执行完整测试，启动两个独立工作进程。固定种子生成平滑、突变、特殊浮点位模式三种输入。预热一次并测量三轮，每轮 90 秒、整套 600 秒。计时覆盖放行到最后一次解码发布，字节和随机块核验在计时结束后执行。每轮 24594 条编解码对，吞吐取三次实测中位数，峰值 RSS 取六个实测工作 PID 的生命周期 `wait4` 最大单值。最后一行为机器可读报告，内含命令、完整测试及工作进程日志、输入摘要、每轮测量和实测环境。

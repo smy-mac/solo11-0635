@@ -5,11 +5,15 @@ import fcntl
 import hashlib
 import os
 import select
+import shutil
 import stat
 import sys
 import time
 
 from . import CHUNK, RECORD, Decoder, Encoder, FormatError, read_block, require, stream
+from .recovery import FRAGMENTS_DIR, build_recovery_package
+
+RECOVER_ACTIONS = ('recover', 'recovery', 'restore')
 
 
 class Digest:
@@ -118,6 +122,104 @@ def publish(path, source, produce, validate):
 
 
 
+def remove_tree(path):
+    """Remove a private staging/backup directory tree without following links."""
+    def on_error(func, target, error):
+        raise OSError(f'cannot remove {target}: {error[1]}')
+
+    shutil.rmtree(path, onerror=on_error)
+
+
+def publish_recovery(path, source_identity, build):
+    """Publish a recovery package directory with the same durability contract as
+    the single-file publisher: persistent per-target nonblocking lock, reserved
+    private staging, barrier before the swap, atomic directory replacement and
+    parent fsync.  The previous package is moved aside and removed only after the
+    new package is committed; any failure before the swap leaves the old target
+    byte-for-byte intact."""
+    parent, name = os.path.split(path)
+    require(bool(name) and not name.startswith('.txs1-'), 'output_name', 0)
+    key = '.txs1-' + hashlib.sha256(os.fsencode(name)).hexdigest()
+    directory = os.open(parent or '.', os.O_RDONLY | os.O_DIRECTORY)
+    staging_name = key + '.recovery-stage'
+    backup_name = key + '.recovery-old'
+    staging_path = os.path.join(parent or '.', staging_name)
+    backup_path = os.path.join(parent or '.', backup_name)
+    try:
+        with output_lock(directory, key):
+            target = inspect(directory, name)
+            if target is not None:
+                require((target.st_dev, target.st_ino)
+                        != (source_identity.st_dev, source_identity.st_ino),
+                        'same_file', 0)
+                require(stat.S_ISDIR(target.st_mode), 'output_type', 0)
+            for reserved, reserved_path in ((staging_name, staging_path),
+                                             (backup_name, backup_path)):
+                stale = inspect(directory, reserved)
+                if stale is not None:
+                    require(stat.S_ISDIR(stale.st_mode)
+                            and stale.st_uid == os.geteuid()
+                            and stat.S_IMODE(stale.st_mode) == 0o700,
+                            'stage_identity', 0)
+                    remove_tree(reserved_path)
+            os.mkdir(staging_name, 0o700, dir_fd=directory)
+            swapped_old = False
+            try:
+                manifest = build(staging_path)
+                # Test barrier / pre-publication measurement point: every
+                # package data file is written and fsynced, nothing is renamed.
+                test_barrier()
+                target = inspect(directory, name)
+                if target is not None:
+                    require(stat.S_ISDIR(target.st_mode), 'output_type', 0)
+                    os.replace(name, backup_name, src_dir_fd=directory,
+                               dst_dir_fd=directory)
+                    swapped_old = True
+                os.replace(staging_name, name, src_dir_fd=directory,
+                           dst_dir_fd=directory)
+                try:
+                    os.fsync(directory)
+                except OSError as error:
+                    raise FormatError('publication_uncertain', 0) from error
+            except BaseException:
+                # Roll the previous package back if the swap itself failed after
+                # moving it aside; always drop the incomplete staging tree.
+                if swapped_old and inspect(directory, name) is None \
+                        and inspect(directory, backup_name) is not None:
+                    try:
+                        os.replace(backup_name, name, src_dir_fd=directory,
+                                   dst_dir_fd=directory)
+                    except OSError:
+                        pass
+                if inspect(directory, staging_name) is not None:
+                    remove_tree(staging_path)
+                raise
+            if inspect(directory, backup_name) is not None:
+                try:
+                    remove_tree(backup_path)
+                    os.fsync(directory)
+                except OSError:
+                    # The new package is already committed; a reserved backup
+                    # left behind is reclaimed by the next run.
+                    pass
+            # Best-effort durability of the package's own directory entries;
+            # the parent fsync above is the publication commit point.
+            for sub_name in (name, os.path.join(name, FRAGMENTS_DIR)):
+                try:
+                    sub_fd = os.open(sub_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                     dir_fd=directory)
+                    try:
+                        os.fsync(sub_fd)
+                    finally:
+                        os.close(sub_fd)
+                except OSError:
+                    pass
+            return manifest
+    finally:
+        os.close(directory)
+
+
+
 class StdinReader:
     def __init__(self, file):
         self.file = file
@@ -177,6 +279,21 @@ def run(args):
         return publish(args.output, identity, produce, validate)
 
 
+def run_recover(args):
+    source = open(args.input, 'rb', buffering=0,
+                  opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK))
+    try:
+        identity = os.fstat(source.fileno())
+        require(stat.S_ISREG(identity.st_mode), 'input_type', 0)
+
+        def build(staging_path):
+            return build_recovery_package(source, staging_path, args.input)
+
+        return publish_recovery(args.output, identity, build)
+    finally:
+        source.close()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='timestamp_xor_series')
     modes = parser.add_subparsers(dest='action', required=True)
@@ -187,8 +304,22 @@ def main(argv=None):
             mode.add_argument('index', type=int)
         if action != 'verify':
             mode.add_argument('-o', '--output', required=True)
+    recover_mode = modes.add_parser(
+        'recover', aliases=('recovery', 'restore'),
+        help='salvage verified blocks from a damaged TXS1 into a package directory')
+    recover_mode.add_argument('input')
+    recover_mode.add_argument('-o', '--output', required=True,
+                              help='recovery package directory to publish')
     args = parser.parse_args(argv)
     try:
+        if args.action in RECOVER_ACTIONS:
+            manifest = run_recover(args)
+            summary = manifest['summary']
+            print(f"recover fragments={summary['fragment_count']} "
+                  f"gaps={summary['gap_block_count']} "
+                  f"records={summary['recovered_record_count']} "
+                  f"output={args.output}")
+            return 0
         count = run(args)
     except FormatError as error:
         print(error, file=sys.stderr)
