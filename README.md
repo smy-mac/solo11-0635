@@ -7,9 +7,10 @@ python3 -B -m timestamp_xor_series encode measurements.raw -o measurements.txs
 python3 -B -m timestamp_xor_series decode measurements.txs -o restored.raw
 python3 -B -m timestamp_xor_series verify measurements.txs
 python3 -B -m timestamp_xor_series block measurements.txs 0 -o first.raw
+python3 -B -m timestamp_xor_series merge segment-1.txs segment-2.txs segment-3.txs -o day.txs
 ```
 
-前三个命令支持 `-` 读取非寻址 stdin。`block` 接受稳定、可寻址的普通文件，块号从零开始。输出文件原子发布，标准输出为操作和记录数。失败以非零状态退出，标准错误包含类别及从零开始的输入字节偏移。文件系统和发布错误使用偏移 0。空输入合法，残缺原始记录报 `truncated_record`。
+前三个命令支持 `-` 读取非寻址 stdin。`block` 接受稳定、可寻址的普通文件，块号从零开始。`merge`（别名 `concat`、`concatenate`、`join`、`combine`、`cat`）按给出的录制顺序接收一份或多份稳定普通 TXS1 分段，流式解码并经同一个 `Encoder` 重新分块编码为单份标准 TXS1 归档；输出与把各分段的原始记录按顺序连接后一次编码逐字节一致，时间戳与 64 位值原字（含正负零和全部 NaN 载荷）原样保留。合法空分段可位于任意位置，全部为空时产出合法空归档。`merge` 只接受普通文件，不接受 stdin。输出文件原子发布，标准输出为操作和记录数（经别名调用时也打印规范动作名 `merge`）。失败以非零状态退出，标准错误包含输入序号、错误类别及该文件内从零起算的字节偏移，形如 `merge input=2/3 segment=2 category=truncated offset=1234`；文件系统和发布错误使用偏移 0。空输入合法，残缺原始记录报 `truncated_record`。
 
 ## v1 字节格式
 
@@ -43,11 +44,23 @@ python3 -B -m timestamp_xor_series block measurements.txs 0 -o first.raw
 
 替换前失败会保留旧目标，重跑会从稳定输入重新编解码。替换后父目录同步失败返回 `publication_uncertain`，此时应检查当前目标是否存在并对容器执行 `verify`，或将原始输出的长度与摘要与稳定输入的预期对照。掉电持久性依赖文件系统落实 `fsync` 和同目录原子替换语义。基线的测试屏障设在已同步暂存与替换之间，等待有界。测试分别向真实 encode、decode 进程发送 SIGKILL 并验证恢复。
 
+## 分段合并（merge）
+
+`merge` 把按录制顺序给出的一份或多份 TXS1 分段合并为一份标准归档。实现是单遍流式流水线：每个输入分段由独立 `Decoder` 顺序读取并完成整段校验（块 CRC、目录逐字段交叉核对、尾信息一致、EOF 精确），解码出的规范 16 字节记录块直接喂给跨分段共享的单个 `Encoder`，写入发布暂存文件。合并不拼接容器字节，而是按合并后的 256 条块网格重新分块，因此分段各自的末尾短块会落在合并结果的任意块位置，`verify`、`decode` 与按合并块号的 `block`（含横跨接缝的块）均按普通归档工作。
+
+- 只有每份输入完整、合并时间轴成立、回读校验通过，暂存才会原子替换目标。末份输入即使全部记录已可读，尾部截断、尾后多字节、或 CRC 正确但与实读块不符的目录仍使整次操作失败；错误定位到具体第几份输入及该文件内偏移。
+- 相邻非空分段之间的首时间差必须在 `[1, 2^63−1]`；空分段不参与接缝。合并结果同样遵守 4096 块、1,048,576 条、16 MiB 原始数据、20 MiB 容器上限，恰好达到上限的合法输入可合并；跨分段累计超限以当前输入的块载荷偏移报告。
+- 资源约束：除发布暂存（即唯一一份待发布压缩归档）外不在磁盘留下记录副本；解码记录只以至多一个已完成块（≤4 KiB 原始字节）的队列在会话间传递，编码侧只保留当前 256 条块；每次源读取请求不超过 64 KiB。
+- 发布与恢复完全复用既有语义：每目标同目录持久锁的非阻塞排他（争用报 `output_locked`）、拒绝符号链接/非普通目标/与任一输入同身份（含硬链接）的目标、暂存私有身份回收、写后正式解码回读比对长度与 SHA-256、fsync 暂存、原子替换、fsync 父目录；父目录同步失败报 `publication_uncertain`。替换前坏分段、写入失败或 SIGKILL 均保留旧目标，重跑会回收私有暂存并发布完整新归档。
+- 空间验收使用 `tools/verify_baseline.py` 的 worker 0 样本（种子 704921，平滑、突变、特殊位模式各 4,099 条；第一段时间戳保持原值，后两段整体平移使首时间戳恰为上一段末时间戳加 1）。`tools/verify_merge.py` 按协议预热一次后在新工作目录各重复三次，分别测量正常输入与末份少一个尾字节的输入，以运行期间新增临时数据文件逻辑字节数之和的峰值（排除原输入、旧目标与空锁文件）取三次最大值；两种输入峰值均不得超过 111,704 字节（该工作量正常合并归档恰为 111,704 字节）。`tests/test_merge.py` 内含同一协议的回归测试。
+
 ## 离线验证
 
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/txs-report
+python3 -B tools/verify_merge.py --report-dir /tmp/txs-merge-report
+python3 -B tools/verify_merge.py --full-limits   # 额外验证 1,048,576 条上限边界
 ```
 
 基线在临时副本编译并执行完整测试，启动两个独立工作进程。固定种子生成平滑、突变、特殊浮点位模式三种输入。预热一次并测量三轮，每轮 90 秒、整套 600 秒。计时覆盖放行到最后一次解码发布，字节和随机块核验在计时结束后执行。每轮 24594 条编解码对，吞吐取三次实测中位数，峰值 RSS 取六个实测工作 PID 的生命周期 `wait4` 最大单值。最后一行为机器可读报告，内含命令、完整测试及工作进程日志、输入摘要、每轮测量和实测环境。

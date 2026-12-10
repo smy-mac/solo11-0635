@@ -9,7 +9,8 @@ import stat
 import sys
 import time
 
-from . import CHUNK, RECORD, Decoder, Encoder, FormatError, read_block, require, stream
+from . import (CHUNK, HEADER, MAX_TIME, RECORD, Decoder, Encoder, FormatError,
+               read_block, require, stream)
 
 
 class Digest:
@@ -61,12 +62,15 @@ def output_lock(directory, key):
         os.close(fd)
 
 
-def check_target(directory, name, source):
+def check_target(directory, name, sources):
     target = inspect(directory, name)
     if target is not None:
         require(stat.S_ISREG(target.st_mode), 'output_type', 0)
-        require((target.st_dev, target.st_ino) != (source.st_dev, source.st_ino),
-                'same_file', 0)
+        if hasattr(sources, 'st_dev'):
+            sources = [sources]
+        for source in sources:
+            require((target.st_dev, target.st_ino) != (source.st_dev, source.st_ino),
+                    'same_file', 0)
 
 
 def test_barrier():
@@ -177,6 +181,136 @@ def run(args):
         return publish(args.output, identity, produce, validate)
 
 
+class MergeInputError(FormatError):
+    """A format/integrity failure localized to one ordered merge input."""
+
+    def __init__(self, index, count, category, offset, extra=''):
+        self.input_index = index
+        self.input_count = count
+        super().__init__(category, offset)
+        ordinal = index + 1
+        self.args = (f'merge input={ordinal}/{count} segment={ordinal} '
+                     f'category={category} offset={offset}{extra}',)
+
+
+def merge_segments(paths, file, expected=None):
+    """Stream ordered TXS1 segment files into one Encoder bound to ``file``.
+
+    Each segment is fully decoded (block CRCs, directory cross-checks, tail and
+    exact EOF) and its canonical records are fed to a single shared Encoder, so
+    the published bytes equal one encode of the concatenated records.  Only
+    bounded block-sized buffers are retained; every source read is at most
+    CHUNK bytes.  Returns the total record count.
+    """
+    count = len(paths)
+    require(count >= 1, 'input_count', 0)
+    encoder = Encoder(lambda data: write_all(file, data))
+    if expected is None:
+        expected = Digest()
+    total = 0
+    previous_end = None  # last timestamp of the most recent non-empty segment
+    for index, path in enumerate(paths):
+        try:
+            source = open(path, 'rb', buffering=0,
+                          opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK))
+        except OSError as error:
+            raise MergeInputError(index, count, 'input_open', 0,
+                                   f' errno={error.errno}') from error
+        queue = []
+        segment_records = 0
+        first_time = None
+        seam_offset = None
+        last_time = None
+
+        def receive(raw):
+            expected.add(raw)
+            queue.append((raw, decoder.offset))
+
+        decoder = Decoder(receive)
+
+        def drain():
+            nonlocal segment_records, first_time, seam_offset, last_time
+            while queue:
+                raw, block_offset = queue.pop(0)
+                records = len(raw) // RECORD.size
+                if first_time is None:
+                    first_time = RECORD.unpack_from(raw, 0)[0]
+                    seam_offset = block_offset + HEADER.size
+                    if previous_end is not None:
+                        delta = first_time - previous_end
+                        require(1 <= delta <= MAX_TIME, 'time_difference', seam_offset)
+                last_time = RECORD.unpack_from(raw, len(raw) - RECORD.size)[0]
+                try:
+                    encoder.feed(raw)
+                except FormatError as error:
+                    # Encoder diagnostics carry a merge-global raw offset; the
+                    # failing block belongs to the segment currently processed.
+                    raise MergeInputError(index, count, error.category,
+                                          block_offset + HEADER.size) from error
+                segment_records += records
+
+        try:
+            with source:
+                identity = os.fstat(source.fileno())
+                require(stat.S_ISREG(identity.st_mode), 'input_type', 0)
+                while True:
+                    try:
+                        chunk = source.read(CHUNK)
+                    except OSError as error:
+                        raise FormatError('read', decoder.received) from error
+                    if not chunk:
+                        require(chunk == b'', 'read', decoder.received)
+                        decoder.finish()
+                        break
+                    require(len(chunk) <= CHUNK, 'read', decoder.received)
+                    decoder.feed(chunk)
+                    drain()
+                drain()
+        except MergeInputError:
+            raise
+        except FormatError as error:
+            # Decoder offsets are already zero-based within this segment file.
+            raise MergeInputError(index, count, error.category, error.offset) from error
+        except OSError as error:
+            raise MergeInputError(index, count, 'read', decoder.received,
+                                   f' errno={error.errno}') from error
+        total += segment_records
+        decoder_total = decoder.total
+        require(decoder_total == segment_records, 'session_state', 0)
+        if first_time is not None:
+            previous_end = last_time
+    encoder.finish()
+    require(encoder.total == total, 'session_state', 0)
+    return total
+
+
+def run_merge(args):
+    paths = list(args.inputs)
+    identities = []
+    count = len(paths)
+    for index, path in enumerate(paths):
+        try:
+            stat_result = os.stat(path)
+        except OSError as error:
+            raise MergeInputError(index, count, 'input_open', 0,
+                                   f' errno={error.errno}') from error
+        if not stat.S_ISREG(stat_result.st_mode):
+            raise MergeInputError(index, count, 'input_type', 0)
+        identities.append(stat_result)
+    expected = Digest()
+
+    def produce(file):
+        return merge_segments(paths, file, expected)
+
+    def validate(file):
+        actual = Digest()
+        total = stream(file, Decoder(actual.add))
+        require(total * RECORD.size == expected.size, 'readback', 0)
+        require(actual.value() == expected.value(), 'readback', 0)
+
+    return publish(args.output, identities, produce, validate)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='timestamp_xor_series')
     modes = parser.add_subparsers(dest='action', required=True)
@@ -187,9 +321,19 @@ def main(argv=None):
             mode.add_argument('index', type=int)
         if action != 'verify':
             mode.add_argument('-o', '--output', required=True)
+    merge_mode = modes.add_parser(
+        'merge', aliases=('concat', 'concatenate', 'join', 'combine', 'cat'),
+        help='merge one or more ordered TXS1 segments into one archive')
+    merge_mode.add_argument('inputs', nargs='+', metavar='input')
+    merge_mode.add_argument('-o', '--output', required=True)
     args = parser.parse_args(argv)
+    if args.action in ('concat', 'concatenate', 'join', 'combine', 'cat'):
+        args.action = 'merge'
     try:
-        count = run(args)
+        if args.action == 'merge':
+            count = run_merge(args)
+        else:
+            count = run(args)
     except FormatError as error:
         print(error, file=sys.stderr)
         return 1
