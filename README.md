@@ -7,9 +7,30 @@ python3 -B -m timestamp_xor_series encode measurements.raw -o measurements.txs
 python3 -B -m timestamp_xor_series decode measurements.txs -o restored.raw
 python3 -B -m timestamp_xor_series verify measurements.txs
 python3 -B -m timestamp_xor_series block measurements.txs 0 -o first.raw
+python3 -B -m timestamp_xor_series receive recordings
 ```
 
 前三个命令支持 `-` 读取非寻址 stdin。`block` 接受稳定、可寻址的普通文件，块号从零开始。输出文件原子发布，标准输出为操作和记录数。失败以非零状态退出，标准错误包含类别及从零开始的输入字节偏移。文件系统和发布错误使用偏移 0。空输入合法，残缺原始记录报 `truncated_record`。
+
+## 多帧接收
+
+`receive DIR`（别名 `ingest`、`frames`）从 stdin 逐份接收同一条管道上的独立 TXS1 v1 录制。管道保持打开，直到调用方在帧边界读到 EOF 才正常结束。每份录制先有一个 4 字节小端 `u32` 长度，随后是恰好该字节数的完整容器；长度单位是字节，合法范围 1 至 20 MiB（含上界）。录制从零编号，成功与拒收都占用一个编号。每个编号发布为 `DIR/<编号>.raw`，由调用方据此定位文件。每个编号独立校验，包括其自身的目录、尾和帧内 EOF。
+
+每份录制通过 v1 校验后，才把原始记录写入同目录暂存文件、读回核对长度与 SHA-256、同步并以原子替换发布为 `<编号>.raw`。成功时在 `stdin` 输出一行 JSON 回执后才继续读下一帧：
+
+```json
+{"frame": 0, "ok": true, "records": 4099}
+```
+
+合法空归档发布为零字节文件并回执 `records` 为零。完整收到声明范围但校验失败时，不替换该编号的旧文件，输出带帧号、类别和帧内零基字节偏移的回执，并继续接收下一帧：
+
+```json
+{"frame": 1, "ok": false, "category": "crc", "offset": 38303}
+```
+
+下列情况终止整条接收，并以非零状态退出：长度为 0 或超过 20 MiB（`invalid_length`，不等待其载荷）、长度字段残缺（`truncated_length`）、声明载荷未收齐（`truncated_frame`）、输出或发布 I/O 失败、锁冲突（`output_locked`）、以及发布后目录同步失败（`publication_uncertain`）。终止类回执的 `offset` 为整条管道中的零基字节偏移（发布类错误为 0）。只要出现过拒收，最终退出状态即为非零。接收端单次读取不超过 64 KiB；暂存文件随发布写入至多一份原始输出。合作进程争用同一编号时非阻塞报告 `output_locked`。
+
+生产端可在每次写入任意切片，也可一次写入跨越多帧的数据，文件与回执顺序都按帧号递增。成功回执是发布完成的依据：读回、文件同步、原子替换和父目录同步都在输出回执之前完成。替换前失败或被强制终止时，该编号旧文件与更早已确认的文件都保留；重跑同一完整输入会重新发布相同内容。
 
 ## v1 字节格式
 
@@ -51,3 +72,5 @@ python3 -B tools/verify_baseline.py --report-dir /tmp/txs-report
 ```
 
 基线在临时副本编译并执行完整测试，启动两个独立工作进程。固定种子生成平滑、突变、特殊浮点位模式三种输入。预热一次并测量三轮，每轮 90 秒、整套 600 秒。计时覆盖放行到最后一次解码发布，字节和随机块核验在计时结束后执行。每轮 24594 条编解码对，吞吐取三次实测中位数，峰值 RSS 取六个实测工作 PID 的生命周期 `wait4` 最大单值。最后一行为机器可读报告，内含命令、完整测试及工作进程日志、输入摘要、每轮测量和实测环境。
+
+基线另含多帧接收的离线验收集：使用种子 704921 的 worker 0 输入，按突变、特殊位模式、平滑顺序发送三帧，每帧 4,099 条，先用编码入口生成归档并把第二帧最后一字节的最低位翻转。生产者每 257 字节写一次，在每帧结尾保持管道打开并等到回执。第一、三帧各交付 65,584 字节，第二帧以帧内偏移 38,303 报 `crc` 并保留该编号预置文件。同时采样任一时刻尚未发布的临时数据逻辑长度（含已解除目录链接但仍打开的文件，排除输入夹具、已有或已发布目标和空锁文件），预热一次后换新目录测三轮，报告中的 `receive_protocol.temporary_peak_bytes` 三轮最大值不得超过 65,584 字节。

@@ -3,13 +3,15 @@ import argparse
 from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
+import json
 import os
 import select
 import stat
 import sys
 import time
 
-from . import CHUNK, RECORD, Decoder, Encoder, FormatError, read_block, require, stream
+from . import (CHUNK, MAX_FILE, RECORD, U32, Decoder, Encoder, FormatError, read_block,
+               require, stream)
 
 
 class Digest:
@@ -65,8 +67,8 @@ def check_target(directory, name, source):
     target = inspect(directory, name)
     if target is not None:
         require(stat.S_ISREG(target.st_mode), 'output_type', 0)
-        require((target.st_dev, target.st_ino) != (source.st_dev, source.st_ino),
-                'same_file', 0)
+        require(source is None or (target.st_dev, target.st_ino) !=
+                (source.st_dev, source.st_ino), 'same_file', 0)
 
 
 def test_barrier():
@@ -85,6 +87,7 @@ def publish(path, source, produce, validate):
     key = '.txs1-' + hashlib.sha256(os.fsencode(name)).hexdigest()
     directory = os.open(parent or '.', os.O_RDONLY | os.O_DIRECTORY)
     staging = key + '.stage'
+    uncertain = False
     try:
         with output_lock(directory, key):
             check_target(directory, name, source)
@@ -106,28 +109,33 @@ def publish(path, source, produce, validate):
                 try:
                     os.fsync(directory)
                 except OSError as error:
+                    uncertain = True
                     raise FormatError('publication_uncertain', 0) from error
                 return result
             finally:
-                try:
-                    os.unlink(staging, dir_fd=directory)
-                except FileNotFoundError:
-                    pass
+                if not uncertain:
+                    try:
+                        os.unlink(staging, dir_fd=directory)
+                    except FileNotFoundError:
+                        pass
     finally:
         os.close(directory)
 
 
 
 class StdinReader:
-    def __init__(self, file):
+    def __init__(self, file, idle=False):
         self.file = file
         self.offset = 0
+        self.idle = idle
         self.deadline = time.monotonic() + 90
 
     def fileno(self):
         return self.file.fileno()
 
     def read(self, length):
+        if self.idle:
+            self.deadline = time.monotonic() + 90
         remaining = self.deadline - time.monotonic()
         require(remaining > 0 and select.select([self.file], [], [], remaining)[0],
                 'stdin_timeout', self.offset)
@@ -135,6 +143,153 @@ class StdinReader:
         if data is not None:
             self.offset += len(data)
         return data
+
+
+PREFIX = 4
+FRAME_CHUNK = 16384
+
+
+def frame_name(frame):
+    return f'{frame}.raw'
+
+
+class Rejection(FormatError):
+    """A complete frame failed TXS1 validation; its bytes were all consumed."""
+
+
+class Frames:
+    """Split a byte stream into length-prefixed TXS1 frames delivered one at a time."""
+
+    def __init__(self, source):
+        self.source = source
+        self.offset = 0
+        self.remaining = 0
+
+    def read(self, length):
+        require(1 <= length <= FRAME_CHUNK, 'read', self.offset)
+        data = self.source.read(length)
+        if not data:
+            return b''
+        require(len(data) <= length <= CHUNK, 'read', self.offset)
+        self.offset += len(data)
+        return data
+
+    def exact(self, length):
+        chunks, have = [], 0
+        while have < length:
+            chunk = self.read(length - have)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            have += len(chunk)
+        return b''.join(chunks)
+
+    def begin(self):
+        """Read one frame prefix; return its declared size, or None at clean EOF."""
+        start = self.offset
+        header = self.exact(PREFIX)
+        if not header:
+            return None
+        require(len(header) == PREFIX, 'truncated_length', self.offset)
+        size = U32.unpack(header)[0]
+        require(1 <= size <= MAX_FILE, 'invalid_length', start)
+        self.remaining = size
+        return size
+
+    def payload(self, length):
+        """Return up to length frame bytes, b'' exactly when the frame is exhausted."""
+        if not self.remaining:
+            return b''
+        chunk = self.read(min(length, self.remaining, FRAME_CHUNK))
+        if not chunk:
+            raise FormatError('truncated_frame', self.offset)
+        self.remaining -= len(chunk)
+        return chunk
+
+
+class Payload:
+    def __init__(self, frames):
+        self.frames = frames
+
+    def read(self, length):
+        return self.frames.payload(length)
+
+
+def accept_frame(directory, number, frames):
+    expected = Digest()
+    failed = []
+
+    def produce(file):
+        def sink(data):
+            try:
+                write_all(file, data)
+            except BaseException as error:
+                failed.append(error)
+                raise
+            expected.add(data)
+        try:
+            return stream(Payload(frames), Decoder(sink), FRAME_CHUNK)
+        except FormatError as error:
+            if failed or error.category in ('read', 'stdin_timeout', 'truncated_frame',
+                                            'truncated_length', 'invalid_length'):
+                raise
+            raise Rejection(error.category, error.offset) from error
+
+    def validate(file):
+        actual = Digest()
+        total = 0
+        for chunk in iter(lambda: file.read(CHUNK), b''):
+            actual.add(chunk)
+            total += len(chunk) // RECORD.size
+        require(total * RECORD.size == actual.size == expected.size and
+                actual.value() == expected.value(), 'readback', 0)
+
+    return publish(os.path.join(directory, frame_name(number)), None, produce, validate)
+
+
+def receipt(**fields):
+    """Emit one machine-readable line; offsets are relative to the frame they name."""
+    print(json.dumps(fields), flush=True)
+
+
+def receive(source, output):
+    """Accept length-prefixed TXS1 frames until EOF between frames, publishing each.
+
+    Prefix failures name the pipeline offset of the prefix start. A frame that ends
+    early names the pipeline offset where input was missing. Rejections and output
+    failures are relative to the frame (zero for publication errors).
+    """
+    os.makedirs(output, exist_ok=True)
+    frames = Frames(source)
+    number = rejected = 0
+    while True:
+        try:
+            size = frames.begin()
+        except FormatError as error:
+            receipt(frame=number, ok=False, category=error.category, offset=error.offset)
+            raise
+        if size is None:
+            break
+        try:
+            count = accept_frame(output, number, frames)
+        except Rejection as error:
+            receipt(frame=number, ok=False, category=error.category, offset=error.offset)
+            number += 1
+            rejected += 1
+            continue
+        except FormatError as error:
+            position = frames.offset if error.category in ('truncated_frame',
+                                                           'truncated_length') else 0
+            receipt(frame=number, ok=False, category=error.category, offset=position)
+            raise
+        except OSError:
+            receipt(frame=number, ok=False, category='io', offset=0)
+            raise
+        receipt(frame=number, ok=True, records=count)
+        number += 1
+    if rejected:
+        raise FormatError('rejected_frames', frames.offset)
+    return number
 
 
 def run(args):
@@ -154,14 +309,14 @@ def run(args):
                 return stream(source, Encoder(lambda data: write_all(file, data)),
                               observe=expected.add)
 
-            def receive(data):
+            def sink(data):
                 write_all(file, data)
                 expected.add(data)
 
             if args.action == 'decode':
-                return stream(source, Decoder(receive))
+                return stream(source, Decoder(sink))
             data = read_block(source, args.index)
-            receive(data)
+            sink(data)
             return len(data) // RECORD.size
 
         def validate(file):
@@ -177,9 +332,15 @@ def run(args):
         return publish(args.output, identity, produce, validate)
 
 
+RECEIVE_ALIASES = ('receive', 'ingest', 'frames')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='timestamp_xor_series')
     modes = parser.add_subparsers(dest='action', required=True)
+    modes.add_parser('receive', aliases=RECEIVE_ALIASES[1:],
+                     help='accept length-prefixed TXS1 frames from stdin, one file per frame'
+                     ).add_argument('output', help='directory receiving N.raw files')
     for action in ('encode', 'decode', 'verify', 'block'):
         mode = modes.add_parser(action)
         mode.add_argument('input')
@@ -188,15 +349,18 @@ def main(argv=None):
         if action != 'verify':
             mode.add_argument('-o', '--output', required=True)
     args = parser.parse_args(argv)
+    receive_mode = args.action in RECEIVE_ALIASES
     try:
-        count = run(args)
+        count = (receive(StdinReader(sys.stdin.buffer.raw, idle=True), args.output)
+                 if receive_mode else run(args))
     except FormatError as error:
         print(error, file=sys.stderr)
         return 1
     except OSError as error:
         print(f'io offset=0 errno={error.errno}', file=sys.stderr)
         return 1
-    print(f'{args.action} records={count}')
+    if not receive_mode:
+        print(f'{args.action} records={count}')
     return 0
 
 

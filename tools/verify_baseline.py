@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline build, correctness tests and synchronized process measurements."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -12,9 +13,11 @@ import shutil
 import signal
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -220,6 +223,134 @@ def environment():
             'target_runner_measurement': 'unknown'}
 
 
+def receipt_protocol(root, scratch, deadline):
+    """Offline acceptance of the multi-frame receive entry point over real pipes.
+
+    Three baseline seed-704921 worker-0 frames are sent in bursts/special/smooth order
+    in at most 257-byte writes.  The producer keeps the pipe open at each frame's end
+    until the receipt arrives.  A concurrent sampler sums the logical length of every
+    unpublished temporary data file, including unlinked-but-open staging files.
+    """
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from timestamp_xor_series import RECORD
+    from timestamp_xor_series.__main__ import main as cli_main
+
+    directory = scratch / 'receive'
+    fixtures = directory / 'fixtures'
+    fixtures.mkdir(parents=True)
+    order = ('bursts', 'special', 'smooth')
+    archives = []
+    for name in order:
+        rows = list(samples(0, PROFILES.index(name)))
+        raw_path = fixtures / f'{name}.raw'
+        raw_path.write_bytes(b''.join(RECORD.pack(*row) for row in rows))
+        frame_path = fixtures / f'{name}.txs'
+        with open(os.devnull, 'w') as quiet, contextlib.redirect_stdout(quiet):
+            if cli_main(['encode', str(raw_path), '-o', str(frame_path)]):
+                raise RuntimeError(f'encoder failed for {name}')
+        archives.append(frame_path.read_bytes())
+    corrupted = bytearray(archives[1])
+    corrupted[-1] ^= 0x01
+    archives[1] = bytes(corrupted)
+    if [len(item) for item in archives] != [68935, 38307, 4631]:
+        raise RuntimeError('baseline frame sizes changed')
+
+    def temporary(folder):
+        total = 0
+        for entry in folder.iterdir():
+            if entry.name.endswith(('.raw', '.lock')):
+                continue
+            try:
+                total += entry.stat().st_size
+            except FileNotFoundError:
+                pass
+        for pid in os.listdir('/proc'):
+            if not pid.isdigit():
+                continue
+            try:
+                descriptors = os.listdir(f'/proc/{pid}/fd')
+            except OSError:
+                continue
+            for descriptor in descriptors:
+                try:
+                    link = os.readlink(f'/proc/{pid}/fd/{descriptor}')
+                except OSError:
+                    continue
+                if ' (deleted)' in link and '.txs1-' in link:
+                    try:
+                        total += os.stat(link[:link.rindex(' (deleted)')]).st_size
+                    except OSError:
+                        pass
+        return total
+
+    def one_round(target):
+        target.mkdir()
+        for number in range(3):
+            (target / f'{number}.raw').write_bytes(b'preinstalled')
+        command = [PYTHON, '-B', '-m', 'timestamp_xor_series', 'receive', str(target)]
+        process = subprocess.Popen(command, cwd=str(root), stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        peak = [0]
+        done = threading.Event()
+
+        def sample():
+            while not done.is_set():
+                peak[0] = max(peak[0], temporary(target))
+                time.sleep(0.0005)
+
+        sampler = threading.Thread(target=sample)
+        sampler.start()
+        lines = []
+        try:
+            for frame in archives:
+                stream = struct.pack('<I', len(frame)) + frame
+                for start in range(0, len(stream), 257):
+                    process.stdin.write(stream[start:start + 257])
+                    process.stdin.flush()
+                peak[0] = max(peak[0], temporary(target))
+                # Block on the receipt, keeping the pipe open, before the next frame.
+                line = process.stdout.readline()
+                if not line:
+                    raise RuntimeError(process.stderr.read().decode(errors='replace'))
+                lines.append(line)
+            process.stdin.close()
+            lines.extend(process.stdout.readlines())
+            err = process.stderr.read()
+            process.wait(timeout=before(deadline))
+        finally:
+            done.set()
+            sampler.join()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        receipts = [json.loads(line) for line in lines
+                    if line.startswith(b'{')]
+        expected = [
+            {'frame': 0, 'ok': True, 'records': COUNT},
+            {'frame': 1, 'ok': False, 'category': 'crc', 'offset': 38303},
+            {'frame': 2, 'ok': True, 'records': COUNT},
+        ]
+        if receipts != expected:
+            raise RuntimeError(f'receive receipts differ: {receipts}')
+        if process.returncode != 1:
+            raise RuntimeError(f'receive exit status {process.returncode}: {err!r}')
+        sizes = [(target / f'{number}.raw').stat().st_size for number in range(3)]
+        if sizes != [COUNT * RECORD.size, len(b'preinstalled'), COUNT * RECORD.size]:
+            raise RuntimeError(f'receive file sizes differ: {sizes}')
+        if (target / '1.raw').read_bytes() != b'preinstalled':
+            raise RuntimeError('rejected frame replaced its preinstalled file')
+        return peak[0]
+
+    limit = COUNT * RECORD.size
+    one_round(directory / 'warmup')
+    peaks = [one_round(directory / f'round-{number}') for number in range(3)]
+    if max(peaks) > limit:
+        raise RuntimeError(f'temporary data peak exceeds {limit}: {peaks}')
+    return {'receipts': ['ok', 'crc@38303', 'ok'], 'temporary_peak_bytes': peaks,
+            'temporary_limit_bytes': limit}
+
+
 def baseline(report_dir):
     from math import isfinite
     if sys.platform not in ('linux', 'darwin') or not hasattr(os, 'wait4'):
@@ -238,6 +369,7 @@ def baseline(report_dir):
                             'assert p.is_relative_to(pathlib.Path.cwd())'], ROOT, deadline))
         log.append(capture([PYTHON, '-B', '-m', 'compileall', '-q', str(copy)], copy, deadline))
         log.append(capture([PYTHON, '-B', '-m', 'unittest', 'discover', '-s', 'tests'], copy, deadline))
+        receipt = receipt_protocol(copy, scratch, deadline)
         rounds = [round_run(copy, scratch / f'round-{i}', deadline) for i in range(4)]
         inputs = [worker_data['inputs'] for worker_data in rounds[0]['workers']]
         if any([item['inputs'] for item in report['workers']] != inputs for report in rounds):
@@ -260,11 +392,13 @@ def baseline(report_dir):
             'checks': [{'name': name, 'passed': True} for name in (
                 'source import and isolated compilation', 'golden bytes and independent bit oracle',
                 'malformed input, session state and output failure', 'encode and decode SIGKILL and restart',
-                'two synchronized workers with byte equality, compression and random access')],
+                'two synchronized workers with byte equality, compression and random access',
+                'multi-frame receipts, rejection continuation and bounded temporary data')],
             'measurements': [{'name': 'throughput', 'value': throughput, 'unit': 'samples/s'},
                              {'name': 'peak_rss', 'value': rss, 'unit': 'KiB'}],
             'rss_scope': 'Largest of six measured worker PID lifetime wait4 ru_maxrss values; '
                          'Linux KiB, Darwin bytes divided by 1024',
+            'receive_protocol': receipt,
             'rounds': rounds, 'execution': log, 'environment': environment(),
             'command': ['python3', '-B', 'tools/verify_baseline.py'], 'actual_argv': sys.argv,
         }

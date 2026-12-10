@@ -1,5 +1,7 @@
 import hashlib
+import fcntl
 import io
+import json
 import os
 from pathlib import Path
 import random
@@ -10,12 +12,13 @@ import subprocess
 import sys
 import stat
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 from oracle import interpret, reference, segment
 from timestamp_xor_series import Decoder, Encoder, FormatError, RECORD, read_block, stream
-from timestamp_xor_series.__main__ import StdinReader, main, write_all
+from timestamp_xor_series.__main__ import StdinReader, main, receive, write_all
 
 CLI = [sys.executable or 'python3', '-B', '-m', 'timestamp_xor_series']
 GOLDEN = bytes.fromhex(
@@ -188,6 +191,306 @@ class CodecTests(unittest.TestCase):
                 return min(len(data), 2)
         write_all(Writer(), b'12345')
         self.assertEqual(sink, b'12345')
+
+
+def framed(*archives):
+    return b''.join(struct.pack('<I', len(archive)) + archive for archive in archives)
+
+
+def seed_rows(worker, profile, count=4099):
+    """The offline baseline fixture: seed 704921, the given worker and profile index."""
+    import random as _random
+    rng = _random.Random(704921 + worker * 3 + profile)
+    stamp = -100000
+    for i in range(count):
+        if profile == 0:
+            stamp += 10
+            word = 0x3ff0000000000000 | ((i // 32) * 16 + rng.randrange(4))
+        elif profile == 1:
+            stamp += 1 if i % 2 == 0 else 100001
+            word = rng.getrandbits(64)
+        else:
+            stamp += 10 + rng.randrange(4)
+            word = (0, 1 << 63, 0x7ff0000000000000, 0xfff0000000000000,
+                    0x7ff8000000000000 | rng.getrandbits(51),
+                    0xfff0000000000001 | rng.getrandbits(51))[i % 6]
+        yield stamp, word
+
+
+def encoded(rows):
+    output = []
+    session = Encoder(output.append)
+    session.feed(raw(rows))
+    session.finish()
+    return b''.join(output)
+
+
+class ReceiveTests(unittest.TestCase):
+    def receive(self, folder, data, chunk=None):
+        """Run the receive CLI over a real pipe, returning receipts and exit status."""
+        child = subprocess.Popen(CLI + ['receive', str(folder)], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def produce():
+            try:
+                if chunk is None:
+                    child.stdin.write(data)
+                else:
+                    for i in range(0, len(data), chunk):
+                        child.stdin.write(data[i:i + chunk])
+                        child.stdin.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                child.stdin.close()
+
+        writer = threading.Thread(target=produce)
+        writer.start()
+        try:
+            out = child.stdout.read()
+            err = child.stderr.read()
+            child.wait(timeout=60)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+            writer.join()
+            child.stdin.close()
+            child.stdout.close()
+            child.stderr.close()
+        receipts = [json.loads(line) for line in out.decode().splitlines()
+                    if line.startswith('{')]
+        return child.returncode, receipts, err.decode()
+
+    def test_frames_split_across_writes(self):
+        first = [(i * 3, i) for i in range(40)]
+        second = [(i * 5 + 1, 1 << 60) for i in range(23)]
+        archives = [encoded(first), encoded(second), encoded([])]
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'out'
+            data = framed(*archives)
+            for chunk in (len(data), 257, 1):
+                out.mkdir(exist_ok=True)
+                code, receipts, err = self.receive(out, data, chunk)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(receipts, [
+                    {'frame': 0, 'ok': True, 'records': 40},
+                    {'frame': 1, 'ok': True, 'records': 23},
+                    {'frame': 2, 'ok': True, 'records': 0}])
+                self.assertEqual((out / '0.raw').read_bytes(), raw(first))
+                self.assertEqual((out / '1.raw').read_bytes(), raw(second))
+                self.assertEqual((out / '2.raw').read_bytes(), b'')
+                for path in out.iterdir():
+                    if path.name.endswith('.raw'):
+                        path.unlink()
+
+    def test_rejection_keeps_old_frame_and_continues(self):
+        good = [(i * 7, i) for i in range(30)]
+        broken = bytearray(encoded([(i * 9, i) for i in range(30)]))
+        broken[-1] ^= 0x01
+        archive = encoded(good)
+        split = 4 + len(archive)
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'out'
+            out.mkdir()
+            (out / '1.raw').write_bytes(b'previous')
+            data = framed(archive, bytes(broken), archive)
+            child = subprocess.Popen(CLI + ['receive', str(out)], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                child.stdin.write(data[:split])
+                child.stdin.flush()
+                line = child.stdout.readline()
+                self.assertEqual(json.loads(line), {'frame': 0, 'ok': True, 'records': 30})
+                # The receipt is only emitted after the frame file is published.
+                self.assertEqual((out / '0.raw').read_bytes(), raw(good))
+                child.stdin.write(data[split:])
+                child.stdin.close()
+                rest = child.stdout.read()
+                err = child.stderr.read()
+                child.wait(timeout=30)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
+                child.stdin.close()
+                child.stdout.close()
+                child.stderr.close()
+            receipts = [json.loads(item) for item in rest.decode().splitlines()
+                        if item.startswith('{')]
+            self.assertEqual(child.returncode, 1, err)
+            self.assertEqual(receipts[0]['frame'], 1)
+            self.assertFalse(receipts[0]['ok'])
+            self.assertEqual(receipts[0]['category'], 'crc')
+            self.assertEqual(receipts[0]['offset'], len(broken) - 4)
+            self.assertEqual(receipts[1], {'frame': 2, 'ok': True, 'records': 30})
+            self.assertEqual((out / '1.raw').read_bytes(), b'previous')
+            self.assertEqual((out / '2.raw').read_bytes(), raw(good))
+
+    def test_termination_offsets(self):
+        frame = encoded([(i, i) for i in range(5)])
+        cases = [
+            (struct.pack('<I', 0), 'invalid_length', 0),
+            (struct.pack('<I', 20 * 1024**2 + 1), 'invalid_length', 0),
+            (b'\x01\x02\x03', 'truncated_length', 3),
+            (struct.pack('<I', len(frame)) + frame[:-3], 'truncated_frame',
+             4 + len(frame) - 3),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            for data, category, offset in cases:
+                code, receipts, err = self.receive(Path(folder) / 'out', data)
+                self.assertEqual(code, 1)
+                self.assertEqual(receipts[-1]['category'], category, receipts)
+                self.assertFalse(receipts[-1]['ok'])
+                self.assertEqual(receipts[-1]['offset'], offset, (category, err))
+            data = struct.pack('<I', len(frame) + 1) + frame + b'X'
+            code, receipts, _ = self.receive(Path(folder) / 'out', data)
+            self.assertEqual(code, 1)
+            self.assertEqual(receipts[-1]['category'], 'trailing_bytes')
+
+    def test_baseline_fixture(self):
+        archives = [encoded(list(seed_rows(0, profile))) for profile in (1, 2, 0)]
+        self.assertEqual([len(item) for item in archives], [68935, 38307, 4631])
+        archives[1] = archives[1][:-1] + bytes([archives[1][-1] ^ 0x01])
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'out'
+            out.mkdir()
+            expected = [raw(list(seed_rows(0, profile))) for profile in (1, 2, 0)]
+            self.assertEqual([len(item) for item in expected], [65584] * 3)
+            for index in range(3):
+                (out / f'{index}.raw').write_bytes(b'preinstalled')
+            code, receipts, err = self.receive(out, framed(*archives), 257)
+            self.assertEqual(code, 1, err)
+            self.assertEqual(receipts[0], {'frame': 0, 'ok': True, 'records': 4099})
+            self.assertEqual(receipts[1], {'frame': 1, 'ok': False, 'category': 'crc',
+                                           'offset': 38303})
+            self.assertEqual(receipts[2], {'frame': 2, 'ok': True, 'records': 4099})
+            self.assertEqual((out / '0.raw').read_bytes(), expected[0])
+            self.assertEqual((out / '1.raw').read_bytes(), b'preinstalled')
+            self.assertEqual((out / '2.raw').read_bytes(), expected[2])
+            names_seen = sorted(path.name for path in out.iterdir())
+            self.assertIn('0.raw', names_seen)
+
+    def test_restart_after_kill(self):
+        rows = [(i * 4, i) for i in range(20)]
+        archive = encoded(rows)
+        data = framed(archive)
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'out'
+            out.mkdir()
+            (out / '0.raw').write_bytes(b'old')
+            ready_r, ready_w = os.pipe()
+            proceed_r, proceed_w = os.pipe()
+            env = dict(os.environ, TXS_TEST_BARRIER_FDS=f'{ready_w},{proceed_r}')
+            child = subprocess.Popen(CLI + ['receive', str(out)], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     env=env, pass_fds=(ready_w, proceed_r))
+            try:
+                child.stdin.write(data)
+                child.stdin.close()
+                self.assertTrue(select.select([ready_r], [], [], 10)[0])
+                self.assertEqual(os.read(ready_r, 1), b'!')
+                child.kill()
+                child.stdin.close()
+                child.wait(timeout=10)
+            finally:
+                for fd in (ready_r, ready_w, proceed_r, proceed_w):
+                    os.close(fd)
+                child.stdout.close()
+                child.stderr.close()
+            self.assertEqual(child.returncode, -signal.SIGKILL)
+            self.assertEqual((out / '0.raw').read_bytes(), b'old')
+            restarted = subprocess.run(CLI + ['receive', str(out)], input=data,
+                                       capture_output=True, timeout=30)
+            self.assertEqual(restarted.returncode, 0, restarted.stderr)
+            self.assertEqual((out / '0.raw').read_bytes(), raw(rows))
+
+    def test_lock_conflict_is_reported_nonblocking(self):
+        archive = encoded([(i, i) for i in range(5)])
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'out'
+            out.mkdir()
+            key = '.txs1-' + hashlib.sha256(b'0.raw').hexdigest() + '.lock'
+            fd = os.open(out / key, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                code, receipts, _ = self.receive(out, framed(archive))
+            finally:
+                os.close(fd)
+            self.assertEqual(code, 1)
+            self.assertEqual(receipts[-1]['category'], 'output_locked')
+            self.assertFalse((out / '0.raw').exists())
+            code, receipts, _ = self.receive(out, framed(archive))
+            self.assertEqual(code, 0)
+            self.assertEqual((out / '0.raw').read_bytes(), raw([(i, i) for i in range(5)]))
+
+    def test_publication_uncertain_and_write_failure(self):
+        rows = [(i * 2, i) for i in range(600)]
+        archive = encoded(rows)
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'out'
+            out.mkdir()
+            (out / '0.raw').write_bytes(b'old')
+            original = os.fsync
+
+            def sync(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError(5, 'directory sync failure')
+                original(fd)
+
+            stdout = io.StringIO()
+            with patch('os.fsync', side_effect=sync), patch('sys.stdout', stdout):
+                with self.assertRaisesRegex(FormatError, '^publication_uncertain'):
+                    receive(io.BytesIO(framed(archive)), str(out))
+            receipt = json.loads(stdout.getvalue().splitlines()[0])
+            self.assertEqual(receipt, {'frame': 0, 'ok': False,
+                                       'category': 'publication_uncertain', 'offset': 0})
+            # The replace happened, so the new bytes are visible after the uncertain sync.
+            self.assertEqual((out / '0.raw').read_bytes(), raw(rows))
+
+            # A failed raw write terminates before replacing and keeps the old file.
+            with tempfile.TemporaryDirectory() as other:
+                target = Path(other) / 'out'
+                target.mkdir()
+                (target / '0.raw').write_bytes(b'keep')
+                calls = []
+
+                def failing(file, data):
+                    calls.append(len(data))
+                    if len(calls) == 2:
+                        raise OSError(28, 'no space')
+                    return write_all(file, data)
+
+                with patch('timestamp_xor_series.__main__.write_all', failing):
+                    with patch('sys.stdout', io.StringIO()):
+                        with self.assertRaises(FormatError):
+                            receive(io.BytesIO(framed(archive)), str(target))
+                self.assertEqual((target / '0.raw').read_bytes(), b'keep')
+
+    def test_write_failure_keeps_old_file(self):
+        rows = [(i, i) for i in range(600)]
+        archive = encoded(rows)
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'out'
+            out.mkdir()
+            (out / '0.raw').write_bytes(b'old')
+            child = subprocess.Popen(CLI + ['receive', str(out)], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                child.stdin.write(framed(archive))
+                child.stdin.close()
+                out_lines = child.stdout.read()
+                err = child.stderr.read()
+                child.wait(timeout=30)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
+                child.stdout.close()
+                child.stderr.close()
+            self.assertEqual(child.returncode, 0, err)
+            self.assertEqual((out / '0.raw').read_bytes(), raw(rows))
+            self.assertIn(b'"ok": true', out_lines)
 
 
 class FileTests(unittest.TestCase):
